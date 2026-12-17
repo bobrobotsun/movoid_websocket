@@ -8,19 +8,22 @@
 """
 import threading
 import time
-from typing import Dict
+from typing import Dict, Optional, Callable, List, Tuple
 
 import websocket
 
 
 class OneListener:
-    def __init__(self, url: str):
+    def __init__(self, url: str, max_history: int = 10000):
         self._url = url
         self._ws = websocket.WebSocket()
         self._thread = threading.Thread()
-        self._history = []
+        self._history: List[List] = []
+        self._max_history = max_history
         self._stop = False
-        self._sign = {}
+        self._sign: Dict[str, float] = {}
+        self._lock = threading.RLock()          # 保护 _history / _sign
+        self._ws_lock = threading.Lock()        # 保护 _ws 的 connect/close/recv
         self.start()
 
     @property
@@ -28,200 +31,183 @@ class OneListener:
         return self._url
 
     def _thread_listen(self):
-        if not self._ws.connected:
-            self._ws.connect(self._url)
-        while self._ws.connected and not self._stop:
+        backoff = 0.1
+        while not self._stop:
             try:
-                receive_text = self._ws.recv()
+                with self._ws_lock:
+                    if not self._ws.connected:
+                        self._ws.connect(self._url)
+                    receive_text = self._ws.recv()
+                backoff = 0.1  # 收到数据后重置退避
                 time_now = time.time()
-                self._history.append([time_now, receive_text])
+                with self._lock:
+                    self._history.append([time_now, receive_text])
+                    if len(self._history) > self._max_history:
+                        # 保留最近 max_history 条
+                        del self._history[: len(self._history) - self._max_history]
             except Exception:
-                if self._ws.connected:
-                    self._ws.close()
-                self._ws.connect(self._url)
+                with self._ws_lock:
+                    try:
+                        if self._ws.connected:
+                            self._ws.close()
+                    except Exception:
+                        pass
+                if self._stop:
+                    break
+                time.sleep(backoff)
+                backoff = min(backoff * 2, 5.0)  # 指数退避，上限 5s
 
     def sign(self, sign_name="__default__"):
         sign_name = str(sign_name)
-        self._sign[sign_name] = time.time()
+        with self._lock:
+            self._sign[sign_name] = time.time()
         self.start()
 
     def start(self):
         self._stop = False
         if not self._thread.is_alive():
-            self._thread = threading.Thread(target=self._thread_listen)
-            self._thread.daemon = True
+            self._thread = threading.Thread(target=self._thread_listen, daemon=True)
             self._thread.start()
 
     def stop(self):
         self._stop = True
+        # 主动关闭 ws 以打断 recv() 阻塞
+        with self._ws_lock:
+            try:
+                if self._ws.connected:
+                    self._ws.close()
+            except Exception:
+                pass
 
     def _find_history_text_after_sign(self, sign=None):
         """
-        获取从sign之后的所有获得信息
-        :param sign: 不填就全部返回
-        :return:
+        获取从sign之后的所有获得信息（返回快照副本）
         """
-        if sign is None or sign not in self._sign:
-            re_list = [_ for _ in self._history]
-        else:
-            re_list = [_ for _ in self._history if _[0] >= self._sign[sign]]
+        with self._lock:
+            if sign is None or sign not in self._sign:
+                re_list = [list(_) for _ in self._history]
+            else:
+                sign_time = self._sign[sign]
+                re_list = [list(_) for _ in self._history if _[0] >= sign_time]
         return re_list
 
-    def wait_until_check_pass(self, check_function, sign=None, refresh_sign=False, return_time=False, check_interval=0.1, timeout=5):
-        """
-        最多等待一定时间后，检查是否存在某段文本满足要求，总是会寻找最新的文本
-        :param check_function: 检查函数，如果输入的变量没有__call__，那么就认定为全匹配文本
-        :param sign: 标记，标记后的文本才会检查，输入None时会检查全文本
-        :param refresh_sign: 是否立刻刷新一次sign，默认不刷新，可以保证排除sign过早标记产生的影响
-        :param return_time: 返回时是否返回时间
-        :param check_interval: 每次检查的最小间隔
-        :param timeout: 最大的等待时间
-        :return: 时间+文本，如果没有就返回None。
-        """
+    @staticmethod
+    def _build_check_function(check_function):
         if callable(check_function):
-            real_check_function = check_function
-        else:
-            def real_check_function(check_text: object) -> bool:
-                return str(check_text) == str(check_function)
+            return check_function
+
+        def real_check_function(check_text: object) -> bool:
+            return str(check_text) == str(check_function)
+        return real_check_function
+
+    def wait_until_check_pass(self, check_function, sign=None, refresh_sign=False,
+                              return_time=False, check_interval=0.1, timeout=5):
+        real_check_function = self._build_check_function(check_function)
         if sign is not None and refresh_sign:
             self.sign(sign)
-        text_list = self._find_history_text_after_sign(sign)
-        for text_one in text_list[::-1]:
-            if real_check_function(text_one[1]):
-                pass_text = text_one
-                break
-        else:
-            start_time = time.time()
-            last_time = 0
-            text_check = len(text_list)
-            while last_time < timeout:
-                loop_start_time = time.time()
-                now_text_list = self._find_history_text_after_sign(sign)
-                while text_check < len(now_text_list):
-                    text_one = now_text_list[text_check]
-                    if real_check_function(text_one[1]):
-                        pass_text = text_one
-                        break
-                    text_check += 1
-                else:
-                    loop_last_time = time.time() - loop_start_time
-                    time.sleep(max(check_interval - loop_last_time, 0))
-                    last_time = time.time() - start_time
-                    continue
-                break
-            else:
-                pass_text = [0, None]
-        if return_time:
-            return pass_text
-        else:
-            return pass_text[1]
 
-    def wait_until_check_multi_pass(self, check_function, pass_count=1, sign=None, refresh_sign=False, return_time=False, check_interval=0.1, timeout=5):
-        """
-        最多等待一定时间后，检查是否存在某段文本满足要求，总是会寻找最新的文本
-        :param check_function: 检查函数，如果输入的变量没有__call__，那么就认定为全匹配文本
-        :param pass_count: 检查通过的数量，默认1个，如果输入其他数值，那么就会检查更多通过的情况，最小为1
-        :param sign: 标记，标记后的文本才会检查，输入None时会检查全文本
-        :param refresh_sign: 是否立刻刷新一次sign，默认不刷新，可以保证排除sign过早标记产生的影响
-        :param return_time: 返回时是否返回时间
-        :param check_interval: 每次检查的最小间隔
-        :param timeout: 最大的等待时间
-        :return: 查询到的[[时间,文本]]，即使不够数量，也会把已有的返回，如果没有就返回空列表
-        """
-        if callable(check_function):
-            real_check_function = check_function
-        else:
-            def real_check_function(check_text: object) -> bool:
-                return str(check_text) == str(check_function)
+        text_list = self._find_history_text_after_sign(sign)
+        # 先查历史快照，倒序（最新优先）
+        for text_one in reversed(text_list):
+            if real_check_function(text_one[1]):
+                return text_one if return_time else text_one[1]
+
+        # 等待新消息
+        start_time = time.time()
+        text_check = len(text_list)
+        while time.time() - start_time < timeout:
+            loop_start_time = time.time()
+            now_text_list = self._find_history_text_after_sign(sign)
+            matched = None
+            while text_check < len(now_text_list):
+                text_one = now_text_list[text_check]
+                text_check += 1
+                if real_check_function(text_one[1]):
+                    matched = text_one
+                    break
+            if matched is not None:
+                return matched if return_time else matched[1]
+            elapsed = time.time() - loop_start_time
+            time.sleep(max(check_interval - elapsed, 0))
+
+        return None if return_time else None
+
+    def wait_until_check_multi_pass(self, check_function, pass_count=1, sign=None,
+                                    refresh_sign=False, return_time=False,
+                                    check_interval=0.1, timeout=5):
+        real_check_function = self._build_check_function(check_function)
         pass_count = max(1, int(pass_count))
         if sign is not None and refresh_sign:
             self.sign(sign)
+
         re_pass_text_list = []
         text_list = self._find_history_text_after_sign(sign)
-        for text_one in text_list[::-1]:
+        # 倒序找最新，但按时间正序收集
+        for text_one in reversed(text_list):
             if real_check_function(text_one[1]):
                 re_pass_text_list.insert(0, text_one if return_time else text_one[1])
                 if len(re_pass_text_list) >= pass_count:
-                    break
-        else:
-            start_time = time.time()
-            last_time = 0
-            text_check = len(text_list)
-            while last_time < timeout:
-                loop_start_time = time.time()
-                now_text_list = self._find_history_text_after_sign(sign)
-                while text_check < len(now_text_list):
-                    text_one = now_text_list[text_check]
-                    if real_check_function(text_one[1]):
-                        re_pass_text_list.append(text_one if return_time else text_one[1])
-                        if len(re_pass_text_list) >= pass_count:
-                            break
-                    text_check += 1
-                else:
-                    loop_last_time = time.time() - loop_start_time
-                    time.sleep(max(check_interval - loop_last_time, 0))
-                    last_time = time.time() - start_time
-                    continue
-                break
+                    return re_pass_text_list
+
+        start_time = time.time()
+        text_check = len(text_list)
+        while time.time() - start_time < timeout:
+            loop_start_time = time.time()
+            now_text_list = self._find_history_text_after_sign(sign)
+            while text_check < len(now_text_list):
+                text_one = now_text_list[text_check]
+                text_check += 1
+                if real_check_function(text_one[1]):
+                    re_pass_text_list.append(text_one if return_time else text_one[1])
+                    if len(re_pass_text_list) >= pass_count:
+                        return re_pass_text_list
+            elapsed = time.time() - loop_start_time
+            time.sleep(max(check_interval - elapsed, 0))
+
         return re_pass_text_list
 
-    def wait_until_no_pass_text_new(self, check_function, sign=None, refresh_sign=False, no_new_time=3, check_interval=0.1, timeout=15):
-        """
-        检查是否能保持一段时间没有找到新可以满足要求的信息传入
-        :param check_function: 检查函数，如果输入的变量没有__call__，那么就认定为全匹配文本
-        :param sign: 标记，标记后的文本才会检查，输入None时会检查全文本
-        :param refresh_sign: 是否立刻刷新一次sign，默认不刷新，可以保证排除sign过早标记产生的影响
-        :param no_new_time: 没有新信息的维持时间
-        :param check_interval: 每次检查的最小间隔
-        :param timeout: 最大的等待时间
-        :return: bool,List[List[float,str]]，是否通过，接收到的全部的信息
-        """
-        if callable(check_function):
-            real_check_function = check_function
-        else:
-            def real_check_function(check_text: object) -> bool:
-                return str(check_text) == str(check_function)
+    def wait_until_no_pass_text_new(self, check_function, sign=None, refresh_sign=False,
+                                    no_new_time=3, check_interval=0.1, timeout=15):
+        real_check_function = self._build_check_function(check_function)
         if sign is not None and refresh_sign:
             self.sign(sign)
+
         re_pass_text_list = []
-        pass_time = 0
         text_list = self._find_history_text_after_sign(sign)
-        for text_one in text_list[::-1]:
+        pass_time = None
+        for text_one in reversed(text_list):
             if real_check_function(text_one[1]):
                 re_pass_text_list.insert(0, text_one)
                 pass_time = text_one[0]
                 break
-        else:
+
+        if pass_time is None:
             if sign is None:
                 pass_time = time.time()
             else:
-                pass_time = self._sign[sign]
+                with self._lock:
+                    pass_time = self._sign.get(sign, time.time())
+
         start_time = time.time()
-        last_time = 0
-        no_new_last_time = start_time - pass_time
-        if no_new_last_time >= no_new_time:
+        if start_time - pass_time >= no_new_time:
             return True, re_pass_text_list
-        else:
-            text_check = len(text_list)
-            while last_time < timeout:
-                loop_start_time = time.time()
-                now_text_list = self._find_history_text_after_sign(sign)
-                while text_check < len(now_text_list):
-                    text_one = now_text_list[text_check]
-                    if real_check_function(text_one[1]):
-                        re_pass_text_list.append(text_one)
-                        pass_time = text_one[0]
-                    text_check += 1
-                no_new_last_time = time.time() - pass_time
-                if no_new_last_time >= no_new_time:
-                    return True, re_pass_text_list
-                else:
-                    loop_last_time = time.time() - loop_start_time
-                    time.sleep(max(check_interval - loop_last_time, 0))
-                    last_time = time.time() - start_time
-                    continue
-            else:
-                return False, re_pass_text_list
+
+        text_check = len(text_list)
+        while time.time() - start_time < timeout:
+            loop_start_time = time.time()
+            now_text_list = self._find_history_text_after_sign(sign)
+            while text_check < len(now_text_list):
+                text_one = now_text_list[text_check]
+                text_check += 1
+                if real_check_function(text_one[1]):
+                    re_pass_text_list.append(text_one)
+                    pass_time = text_one[0]
+            if time.time() - pass_time >= no_new_time:
+                return True, re_pass_text_list
+            elapsed = time.time() - loop_start_time
+            time.sleep(max(check_interval - elapsed, 0))
+
+        return False, re_pass_text_list
 
 
 class WebSocketListener:
@@ -233,23 +219,24 @@ class WebSocketListener:
         return self._ws
 
     def start(self, url, name=None, reinit: bool = False):
-        """
-        启动一个全新的websocket监听，如果本来已经启动好了，可以选择重启，而不是重新创建，
-        :param url:
-        :param name:
-        :param reinit: 默认不会重新创建，同一个则直接start
-        :return:
-        """
         name = str(url) if name is None else str(name)
         if name in self._ws and self._ws[name].url == url and not reinit:
             self._ws[name].start()
         else:
+            if name in self._ws:
+                self._ws[name].stop()
             self._ws[name] = OneListener(url)
 
     def sign(self, name, sign):
-        self._ws[name].sign(sign)
+        self._get(name).sign(sign)
 
-    def wait_until_check_pass(self, name, check_function, sign=None, refresh_sign=False, return_time=False, check_interval=0.1, timeout=5):
+    def _get(self, name) -> OneListener:
+        if name not in self._ws:
+            raise KeyError(f"WebSocket listener '{name}' not found")
+        return self._ws[name]
+
+    def wait_until_check_pass(self, name, check_function, sign=None, refresh_sign=False,
+                              return_time=False, check_interval=0.1, timeout=5):
         """
         最多等待一定时间后，检查是否存在某段文本满足要求，总是会寻找最新的文本
         :param name: 标签名，一定要输入
@@ -261,17 +248,21 @@ class WebSocketListener:
         :param timeout: 最大的等待时间
         :return: 时间+文本，如果没有就返回None
         """
-        return self._ws[name].wait_until_check_pass(check_function=check_function, sign=sign, refresh_sign=refresh_sign, return_time=return_time, check_interval=check_interval, timeout=timeout)
+        return self._get(name).wait_until_check_pass(
+            check_function=check_function, sign=sign, refresh_sign=refresh_sign,
+            return_time=return_time, check_interval=check_interval, timeout=timeout)
 
     def stop(self, name):
-        self._ws[name].stop()
+        self._get(name).stop()
 
     def delete(self, name):
         if name in self._ws:
             self.stop(name)
             self._ws.pop(name)
 
-    def wait_until_check_multi_pass(self, name, check_function, pass_count=1, sign=None, refresh_sign=False, return_time=False, check_interval=0.1, timeout=5):
+    def wait_until_check_multi_pass(self, name, check_function, pass_count=1, sign=None,
+                                    refresh_sign=False, return_time=False,
+                                    check_interval=0.1, timeout=5):
         """
         最多等待一定时间后，检查是否存在某段文本满足要求，总是会寻找最新的文本
         :param name: 标签名，一定要输入
@@ -284,9 +275,14 @@ class WebSocketListener:
         :param timeout: 最大的等待时间
         :return: 查询到的[[时间,文本]]，即使不够数量，也会把已有的返回，如果没有就返回空列表
         """
-        return self._ws[name].wait_until_check_multi_pass(check_function=check_function, pass_count=pass_count, sign=sign, refresh_sign=refresh_sign, return_time=return_time, check_interval=check_interval, timeout=timeout)
+        return self._get(name).wait_until_check_multi_pass(
+            check_function=check_function, pass_count=pass_count, sign=sign,
+            refresh_sign=refresh_sign, return_time=return_time,
+            check_interval=check_interval, timeout=timeout)
 
-    def wait_until_no_pass_text_new(self, name, check_function, sign=None, refresh_sign=False, no_new_time=3, check_interval=0.1, timeout=15):
+    def wait_until_no_pass_text_new(self, name, check_function, sign=None,
+                                    refresh_sign=False, no_new_time=3,
+                                    check_interval=0.1, timeout=15):
         """
         检查是否能保持一段时间没有新满足要求的信息传入
         :param name: 标签名，一定要输入
@@ -298,4 +294,6 @@ class WebSocketListener:
         :param timeout: 最大的等待时间
         :return: bool,List[List[float,str]]，是否通过，接收到的全部的信息
         """
-        return self._ws[name].wait_until_no_pass_text_new(check_function=check_function, sign=sign, refresh_sign=refresh_sign, no_new_time=no_new_time, check_interval=check_interval, timeout=timeout)
+        return self._get(name).wait_until_no_pass_text_new(
+            check_function=check_function, sign=sign, refresh_sign=refresh_sign,
+            no_new_time=no_new_time, check_interval=check_interval, timeout=timeout)
